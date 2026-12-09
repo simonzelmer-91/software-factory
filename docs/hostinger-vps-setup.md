@@ -188,6 +188,28 @@ Führ danach im Projekt auf deinem Rechner ebenfalls `/init` aus, damit die Fact
 
 Für jedes weitere Projekt wiederholst du einfach einen der beiden Wege. Alle Repos landen auf demselben Board; einen Neustart der Factory brauchst du nicht.
 
+### Zugänge für ein Projekt (optional)
+
+Braucht ein Projekt zum Testen eine Datenbank oder Testkonten (z. B. Supabase), legst du die Werte auf dem Server ab. Nur die Jobs dieses einen Repos bekommen sie; die Vorschau nie.
+
+```bash
+D=/etc/software-factory/projects/besitzer__repo      # z. B. simonzelmer-91__planora-software
+mkdir -p "$D" && chmod 700 "$D"
+nano "$D/env"                                          # je Zeile KEY=WERT, z. B. NEXT_PUBLIC_SUPABASE_URL=…
+chmod 600 "$D/env"
+```
+
+Weitere Dateien (z. B. Testkonten als JSON) legst du in denselben Ordner. Im Job liegen sie schreibgeschützt unter `/project-secrets/`. Damit der Job sie lesen kann, gehören sie dem Nutzer im Job-Image:
+
+```bash
+U=$(docker run --rm --entrypoint id software-factory-job:latest -u)
+chown "$U" "$D" "$D"/*.json && chmod 600 "$D"/*.json
+```
+
+Die Werte aus `env` übergibt Docker direkt (`--env-file`); sie stehen nie auf der Kommandozeile. Wirksam ab dem nächsten Job, ohne Neustart.
+
+> Gib hier nur Zugänge für **Testdaten** frei. Die KI im Job kann alles, was diese Zugänge erlauben. Keine Admin-Schlüssel (z. B. Supabase `service_role`), wenn die Tests ohne auskommen.
+
 ## 9. Die erste Aufgabe übergeben
 
 1. In Claude Code: `/write-spec`. Claude arbeitet die Spec im Interview mit dir aus und legt sie unter `features/PROJ-1-name/spec.md` ab.

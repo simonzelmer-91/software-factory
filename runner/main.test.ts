@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, projectSecretArgs, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -227,4 +227,21 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Projekt-Zugänge ----------
+
+test("projectSecretArgs: ohne Ordner keine Zugänge", () => {
+  assert.deepEqual(projectSecretArgs("me/app", tmp()), []);
+});
+
+test("projectSecretArgs: Ordner schreibgeschützt, env per --env-file, nur für das eigene Repo", () => {
+  const base = tmp();
+  mkdirSync(join(base, "me__app"));
+  assert.deepEqual(projectSecretArgs("me/app", base), ["-v", `${join(base, "me__app")}:/project-secrets:ro`]);
+  writeFileSync(join(base, "me__app", "env"), "A=1\n");
+  const args = projectSecretArgs("me/app", base);
+  assert.deepEqual(args, ["-v", `${join(base, "me__app")}:/project-secrets:ro`, "--env-file", join(base, "me__app", "env")]);
+  assert.ok(!args.join(" ").includes("A=1"), "Werte stehen nie auf der Kommandozeile");
+  assert.deepEqual(projectSecretArgs("me/other", base), []);
 });

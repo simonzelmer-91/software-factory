@@ -279,6 +279,21 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
+
+/**
+ * Optionale Zugänge eines Projekts, z. B. für eine Test-Datenbank und Testkonten:
+ * <projectsDir>/<besitzer>__<repo>/env (KEY=WERT je Zeile) und beliebige weitere Dateien.
+ * Nur die Jobs genau dieses Repos bekommen sie: die Werte aus `env` als Umgebungsvariablen,
+ * den Ordner schreibgeschützt unter /project-secrets. Die Vorschau bekommt sie nie.
+ */
+export const PROJECTS_DIR = process.env.FACTORY_PROJECTS_DIR ?? "/etc/software-factory/projects";
+export function projectSecretArgs(repo: string, base = PROJECTS_DIR): string[] {
+  const dir = join(base, repo.replace("/", "__"));
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) return [];
+  const args = ["-v", `${dir}:/project-secrets:ro`];
+  if (existsSync(join(dir, "env"))) args.push("--env-file", join(dir, "env"));
+  return args;
+}
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
 async function listContainers(): Promise<Container[]> {
@@ -380,6 +395,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`,
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
+    ...projectSecretArgs(repo), // Werte über --env-file, nicht auf der Kommandozeile
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
