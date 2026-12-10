@@ -35,6 +35,26 @@ if [ ! -d repo/.git ]; then
 fi
 cd repo
 git fetch --quiet origin
+# Reste eines abgebrochenen Laufs (z. B. Nutzungslimit) sichern, sonst scheitert der Checkout
+if [ "$PHASE" != "accept" ]; then
+  CUR=$(git symbolic-ref --quiet --short HEAD || true)
+  if [ -n "$(git status --porcelain)" ]; then
+    git config user.email >/dev/null || git config user.email "factory@localhost"
+    git config user.name >/dev/null || git config user.name "Software Factory"
+    git add -A
+    git commit --quiet --no-verify -m "wip: Zwischenstand eines abgebrochenen Laufs"
+  fi
+  if git rev-parse --verify -q "origin/$CUR" >/dev/null; then BASE="origin/$CUR"; else BASE=$(git rev-parse --verify -q origin/HEAD || git rev-parse --verify -q origin/main || true); fi
+  if [ -n "$CUR" ] && [ -n "$BASE" ] && [ -n "$(git rev-list "$BASE..HEAD")" ]; then
+    if [ "$CUR" = "$BRANCH" ] && { [ "$BASE" != "origin/$CUR" ] || git merge-base --is-ancestor "origin/$CUR" HEAD; }; then
+      git push --quiet origin "HEAD:refs/heads/$CUR" && log "Zwischenstand auf $CUR gepusht, der Lauf macht dort weiter"
+    else
+      RESCUE="rettung/$CUR-$(date -u +%Y%m%d-%H%M%S)"
+      git push --quiet origin "HEAD:refs/heads/$RESCUE" && log "Zwischenstand gesichert in $RESCUE"
+    fi
+  fi
+fi
+git reset --quiet --hard
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
 if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
   git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
