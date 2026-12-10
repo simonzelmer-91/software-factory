@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, detectUsageLimit, humanCommentsSinceFactory, lastFactoryMarker, limitRetryStatus,
-  parseLimitReset, projectSecretArgs, readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile,
-  type Config,
+  parseLimitReset, parseProviderDirective, projectSecretArgs, providerForIssue, providerSelectionForIssue,
+  readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -289,4 +289,45 @@ test("limitRetryStatus wartet 10 Minuten nach Reset und nutzt die letzte Phase",
 
   const nonLimit = issue([{ ...failed, body: "<!-- software-factory:failed:build -->\nTypecheck fehlgeschlagen" }]);
   assert.equal(limitRetryStatus(nonLimit, new Date("2026-12-10T17:10:00Z"), 0), null);
+});
+
+// ---------- Provider-Wechsel (Claude / Gemini) ----------
+
+test("parseProviderDirective erkennt explizite Befehle inkl. Gemini-Stufen und ignoriert normale Prosa", () => {
+  assert.deepEqual(parseProviderDirective("/gemini"), { provider: "gemini", model: undefined });
+  assert.deepEqual(parseProviderDirective("/gemini neon"), { provider: "gemini", model: "gemini-4-neon" });
+  assert.deepEqual(parseProviderDirective("Provider: gemini carbon\nSpec: x"), { provider: "gemini", model: "gemini-4-carbon" });
+  assert.deepEqual(parseProviderDirective("eingespielt, weiter mit gemini hydrogen"), { provider: "gemini", model: "gemini-4-hydrogen" });
+  assert.deepEqual(parseProviderDirective("bitte nutze claude für den nächsten Schritt"), { provider: "claude" });
+  assert.deepEqual(parseProviderDirective("/claude bitte\n/gemini nein doch lieber /claude"), { provider: "claude" });
+  assert.equal(parseProviderDirective("Die Spec ist freigegeben."), null);
+});
+
+test("providerForIssue nimmt die letzte berechtigte Wahl und ignoriert Unberechtigte", () => {
+  const base = cfg({ provider: "claude" });
+  const i1 = {
+    body: "Spec: features/PROJ-8/spec.md\nProvider: gemini carbon",
+    comments: [
+      c("fremd", "/claude"), // nicht berechtigt -> ignoriert
+      c("alex", "<!-- software-factory:question:build -->\nMigration?"),
+    ],
+  };
+  assert.deepEqual(providerSelectionForIssue(base, i1), { provider: "gemini", model: "gemini-4-carbon" });
+  assert.equal(providerForIssue(base, i1), "gemini");
+
+  const i2 = {
+    body: "Spec: features/PROJ-8/spec.md",
+    comments: [
+      c("alex", "eingespielt, weiter mit gemini"),
+      c("alex", "<!-- software-factory:failed:build -->\nFehler"),
+      c("alex", "versuch es nochmal mit claude"),
+    ],
+  };
+  assert.equal(providerForIssue(base, i2), "claude");
+});
+
+test("redact entfernt auch Google/Gemini-Keys", () => {
+  const out = redact("key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456 GEMINI_API_KEY=AIzaSecretValue1234567890");
+  assert.ok(!out.includes("AIzaSy"));
+  assert.ok(!out.includes("AIzaSecret"));
 });

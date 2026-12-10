@@ -9,12 +9,16 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
+export type Provider = "claude" | "gemini";
+
 export type Config = {
   repos: string[];
   label: string;
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
   maxParallel: number;
+  provider?: Provider;
   model: string;
+  geminiModel?: string;
   workflow: string;
   pollSeconds: number;
   jobTimeoutMinutes: number;
@@ -73,7 +77,8 @@ function log(event: string, data: Record<string, unknown> = {}) {
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   return {
-    label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
+    label: "factory", maxParallel: 2, provider: "claude", model: "opus", geminiModel: "gemini-4-neon",
+    workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
   };
@@ -137,8 +142,9 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
 export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GEMINI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -268,6 +274,41 @@ export function reworksSinceApproval(issue: Issue): number {
   }
   return n;
 }
+
+const GEMINI_ALIASES: Record<string, string> = {
+  neon: "gemini-4-neon",
+  carbon: "gemini-4-carbon",
+  hydrogen: "gemini-4-hydrogen",
+};
+
+/** Liest eine explizite Provider-Wahl aus Text/Kommentar (z. B. "/gemini", "/gemini neon", "weiter mit gemini carbon"). */
+export function parseProviderDirective(text: string): { provider: Provider; model?: string } | null {
+  const re = /(?:^|\s)\/(claude|gemini)(?:\s+(neon|carbon|hydrogen))?\b|\bprovider\s*:\s*(claude|gemini)(?:\s+(neon|carbon|hydrogen))?\b|\b(?:mit|nutze|nimm|weiter\s+mit|wechsle\s+zu|switch\s+to|use)\s+(claude|gemini)(?:\s+(neon|carbon|hydrogen))?\b/gi;
+  let picked: { provider: Provider; model?: string } | null = null;
+  for (const m of text.matchAll(re)) {
+    const rawProvider = (m[1] || m[3] || m[5] || "").toLowerCase();
+    const rawTier = (m[2] || m[4] || m[6] || "").toLowerCase();
+    if (rawProvider === "claude") picked = { provider: "claude" };
+    else if (rawProvider === "gemini") picked = { provider: "gemini", model: GEMINI_ALIASES[rawTier] };
+  }
+  return picked;
+}
+
+/** Ermittelt den aktiven Provider (und optionales Modell) für den nächsten Schritt. */
+export function providerSelectionForIssue(cfg: Config, issue: Pick<Issue, "body" | "comments">): { provider: Provider; model?: string } {
+  let active: { provider: Provider; model?: string } = { provider: cfg.provider ?? "claude" };
+  const fromBody = parseProviderDirective(issue.body || "");
+  if (fromBody) active = fromBody;
+  for (const c of issue.comments) {
+    if (isFactoryComment(c) || !isTrusted(cfg, loginOf(c))) continue;
+    const fromComment = parseProviderDirective(c.body || "");
+    if (fromComment) active = fromComment;
+  }
+  return active;
+}
+
+export const providerForIssue = (cfg: Config, issue: Pick<Issue, "body" | "comments">): Provider =>
+  providerSelectionForIssue(cfg, issue).provider;
 
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
@@ -457,21 +498,35 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
+  const sel = providerSelectionForIssue(cfg, issue);
+  const provider = sel.provider;
+  const model = provider === "gemini" ? (sel.model ?? cfg.geminiModel ?? "gemini-4-neon") : cfg.model;
+  const authVar = provider === "gemini"
+    ? "GEMINI_API_KEY"
+    : (process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY");
+  if (!process.env[authVar]) {
+    await setStage(repo, issue, "failed");
+    await syncBoard(cfg, issue.url, "failed");
+    await comment(repo, issue.number, `failed:${phase}`,
+      `### ⚠️ Zugang fehlt\n\nFür Provider \`${provider}\` ist \`${authVar}\` auf dem Factory-Server nicht gesetzt.\n\n_Setze \`${authVar}\` in \`/etc/software-factory/secrets.env\` oder wechsle per Kommentar (z. B. \`/claude\` oder \`/gemini\`)._`);
+    return;
+  }
+
   const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
   await docker([
     "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`,
+    "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`, "--label", `sf.provider=${provider}`,
     ...agentLimits(cfg),
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`,
+    "-e", `PROVIDER=${provider}`, "-e", `MODEL=${model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`,
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
     ...projectSecretArgs(repo), // Werte über --env-file, nicht auf der Kommandozeile
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  log("job:started", { repo, issue: issue.number, phase, mode, provider, model, container: name });
 }
 
 /** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
@@ -507,17 +562,22 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
+  const isError = Boolean(result.is_error || result.status === "error" || result.type === "error");
+  const durationMs = result.duration_ms ?? result.stats?.duration_ms ?? null;
+  const turns = result.num_turns ?? result.stats?.tool_calls ?? null;
+  const rawResultText = typeof result.result === "string" ? result.result : (result.error?.message ?? result.message ?? "");
+
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
-  if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
+  if (!problem && (c.exitCode !== 0 || isError)) problem = `Agent wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   const ended = !problem;
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
+    minutes: durationMs ? Math.round(durationMs / 60000) : null,
+    turns, costUsd: result.total_cost_usd ?? null,
   });
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
@@ -527,8 +587,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
-      result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
-      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail,
+      result: rawResultText ? redact(rawResultText.slice(0, 4000)) : null,
+      turns, costUsd: result.total_cost_usd ?? null, errTail,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
@@ -536,13 +596,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
+    turns, costUsd: result.total_cost_usd ?? null, model: cfg.model,
   }) + "\n");
 
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
+    let detail = rawResultText ? rawResultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
@@ -889,12 +949,12 @@ async function tick(cfg: Config) {
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
-    log("config:error", { error: "Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt" });
+  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY && !process.env.GEMINI_API_KEY) {
+    log("config:error", { error: "Weder CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY noch GEMINI_API_KEY gesetzt" });
     process.exit(1);
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
-    log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
+    log("config:warning", { warning: "Beide Claude-Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an Claude-Jobs gegeben." });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
@@ -902,7 +962,8 @@ async function main() {
   log("runner:started", {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
-    containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
+    containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel,
+    provider: cfg.provider ?? "claude", model: cfg.model, geminiModel: cfg.geminiModel ?? "gemini-4-neon", workflow: cfg.workflow,
   });
   while (true) {
     try {
