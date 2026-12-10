@@ -12,8 +12,8 @@ RUN apt-get update -qq \
  && apt-get update -qq && apt-get install -y -qq gh \
  && rm -rf /var/lib/apt/lists/*
 
-# Playwright als globales Paket + Gemini CLI (Browser sind im Basis-Image schon vorhanden)
-RUN npm install -g playwright@1.65.0 @google/gemini-cli && npm cache clean --force
+# Playwright als globales Paket (Browser sind im Basis-Image schon vorhanden)
+RUN npm install -g playwright@1.65.0 && npm cache clean --force
 ENV NODE_PATH=/usr/lib/node_modules
 
 # Factory-Werkzeuge, Playbook und Workflow
@@ -26,10 +26,11 @@ COPY playbooks/improve.md /factory/improve.md
 COPY workflows/ /factory/workflows/
 RUN chmod +x /usr/local/bin/factory-* /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh
 
-# Claude Code als normaler Nutzer installieren (offizieller Installer)
+# Claude Code & Antigravity CLI als normaler Nutzer installieren (offizielle Installer)
 USER pwuser
 ENV HOME=/home/pwuser
 RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 # Python-Projekte: uv (verwaltet Python-Versionen und Pakete selbst)
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH=/home/pwuser/.local/bin:$PATH

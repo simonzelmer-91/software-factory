@@ -14,10 +14,11 @@ export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept =
 WORKFLOW="${WORKFLOW:-starter-kit}"
 
 # Workflow-Skills als Nutzer-Skills bereitstellen (landen nicht im Ziel-Repo)
-mkdir -p "$HOME/.claude/skills" "$HOME/.gemini/skills"
+mkdir -p "$HOME/.claude/skills" "$HOME/.gemini/skills" "$HOME/.gemini/antigravity-cli/skills"
 if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.gemini/skills/"
+  cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.gemini/antigravity-cli/skills/"
 fi
 
 gh auth setup-git >/dev/null
@@ -56,10 +57,17 @@ export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 log "Starte $PROVIDER ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
 set +e
 if [ "$PROVIDER" = "gemini" ]; then
-  if [ -z "${GEMINI_API_KEY:-}" ] && [ -f /work/gemini-oauth.json ]; then
-    cp /work/gemini-oauth.json "$HOME/.gemini/oauth_creds.json"
-    chmod 600 "$HOME/.gemini/oauth_creds.json"
-    printf '{"security":{"auth":{"selectedType":"oauth-personal"}}}\n' > "$HOME/.gemini/settings.json"
+  if [ -d /gemini-auth ]; then
+    cp -r /gemini-auth/. "$HOME/.gemini/"
+    # Skills nach dem Auth-Copy sicherstellen
+    if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
+      mkdir -p "$HOME/.gemini/skills" "$HOME/.gemini/antigravity-cli/skills"
+      cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.gemini/skills/"
+      cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.gemini/antigravity-cli/skills/"
+    fi
+  fi
+  if [ -n "${GEMINI_API_KEY:-}" ]; then
+    export ANTIGRAVITY_MODEL_PROVIDER="${ANTIGRAVITY_MODEL_PROVIDER:-gemini}"
   fi
   {
     cat /factory/playbook.md
@@ -68,10 +76,10 @@ if [ "$PROVIDER" = "gemini" ]; then
     echo ""
     cat /work/prompt.md
   } > /work/gemini-prompt.md
-  gemini -p "$(cat /work/gemini-prompt.md)" \
+  agy -p "$(cat /work/gemini-prompt.md)" \
     --model "$MODEL" \
-    --yolo \
-    --output-format stream-json \
+    --dangerously-skip-permissions \
+    --output-format json \
     > /work/claude.jsonl 2> /work/claude.err
   CODE=$?
 else

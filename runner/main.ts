@@ -45,8 +45,8 @@ type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
-const GEMINI_OAUTH_PATH = process.env.GEMINI_OAUTH_FILE ?? "/etc/software-factory/gemini-oauth.json";
-const hasGeminiOauth = () => existsSync(GEMINI_OAUTH_PATH);
+const GEMINI_AUTH_DIR = process.env.GEMINI_AUTH_DIR ?? "/etc/software-factory/gemini-auth";
+const hasGeminiAuth = () => existsSync(GEMINI_AUTH_DIR);
 const MARK = "<!-- software-factory:";
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board
 const STATUS: Record<string, { name: string; color: string; description: string }> = {
@@ -285,13 +285,15 @@ const GEMINI_ALIASES: Record<string, string> = {
 
 /** Liest eine explizite Provider-Wahl aus Text/Kommentar (z. B. "/gemini", "/gemini neon", "weiter mit gemini carbon"). */
 export function parseProviderDirective(text: string): { provider: Provider; model?: string } | null {
-  const re = /(?:^|\s)\/(claude|gemini)(?:\s+(neon|carbon|hydrogen))?\b|\bprovider\s*:\s*(claude|gemini)(?:\s+(neon|carbon|hydrogen))?\b|\b(?:mit|nutze|nimm|weiter\s+mit|wechsle\s+zu|switch\s+to|use)\s+(claude|gemini)(?:\s+(neon|carbon|hydrogen))?\b/gi;
+  const re = /(?:^|\s)\/(claude|gemini|antigravity)(?:\s+(neon|carbon|hydrogen))?\b|\bprovider\s*:\s*(claude|gemini|antigravity)(?:\s+(neon|carbon|hydrogen))?\b|\b(?:mit|nutze|nimm|weiter\s+mit|wechsle\s+zu|switch\s+to|use)\s+(claude|gemini|antigravity)(?:\s+(neon|carbon|hydrogen))?\b/gi;
   let picked: { provider: Provider; model?: string } | null = null;
   for (const m of text.matchAll(re)) {
     const rawProvider = (m[1] || m[3] || m[5] || "").toLowerCase();
     const rawTier = (m[2] || m[4] || m[6] || "").toLowerCase();
     if (rawProvider === "claude") picked = { provider: "claude" };
-    else if (rawProvider === "gemini") picked = { provider: "gemini", model: GEMINI_ALIASES[rawTier] };
+    else if (rawProvider === "gemini" || rawProvider === "antigravity") {
+      picked = { provider: "gemini", model: GEMINI_ALIASES[rawTier] };
+    }
   }
   return picked;
 }
@@ -484,7 +486,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "gemini-oauth.json"]) rmSync(join(dir, f), { force: true });
+  for (const f of ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err"]) rmSync(join(dir, f), { force: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
@@ -506,17 +508,14 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const authVar = provider === "gemini"
     ? (process.env.GEMINI_API_KEY ? "GEMINI_API_KEY" : null)
     : (process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : (process.env.ANTHROPIC_API_KEY ? "ANTHROPIC_API_KEY" : null));
-  const useGeminiOauth = provider === "gemini" && !authVar && hasGeminiOauth();
-  if (!authVar && !useGeminiOauth) {
+  const useGeminiAuth = provider === "gemini" && !authVar && hasGeminiAuth();
+  if (!authVar && !useGeminiAuth) {
     await setStage(repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
-    const needed = provider === "gemini" ? "`GEMINI_API_KEY` oder `/etc/software-factory/gemini-oauth.json`" : "`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`";
+    const needed = provider === "gemini" ? "`GEMINI_API_KEY` oder `/etc/software-factory/gemini-auth`" : "`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`";
     await comment(repo, issue.number, `failed:${phase}`,
       `### ⚠️ Zugang fehlt\n\nFür Provider \`${provider}\` ist ${needed} auf dem Factory-Server nicht eingerichtet.\n\n_Hinterlege den Zugang oder wechsle per Kommentar (z. B. \`/claude\` oder \`/gemini\`)._`);
     return;
-  }
-  if (useGeminiOauth) {
-    writeJobFile(join(dir, "gemini-oauth.json"), readFileSync(GEMINI_OAUTH_PATH, "utf8"));
   }
 
   const ghToken = (await gh(["auth", "token"])).trim();
@@ -530,6 +529,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     "-e", `PROVIDER=${provider}`, "-e", `MODEL=${model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`,
     "-e", "GH_TOKEN", ...(authVar ? ["-e", authVar] : []), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
+    ...(useGeminiAuth ? ["-v", `${GEMINI_AUTH_DIR}:/gemini-auth:ro`] : []),
     ...projectSecretArgs(repo), // Werte über --env-file, nicht auf der Kommandozeile
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
@@ -956,8 +956,8 @@ async function tick(cfg: Config) {
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY && !process.env.GEMINI_API_KEY && !hasGeminiOauth()) {
-    log("config:error", { error: "Weder Claude-Zugang noch Gemini-Zugang (GEMINI_API_KEY / gemini-oauth.json) gesetzt" });
+  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY && !process.env.GEMINI_API_KEY && !hasGeminiAuth()) {
+    log("config:error", { error: "Weder Claude-Zugang noch Gemini/Antigravity-Zugang (GEMINI_API_KEY / gemini-auth) gesetzt" });
     process.exit(1);
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
