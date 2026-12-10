@@ -441,7 +441,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  for (const f of ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err"]) rmSync(join(dir, f), { force: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
