@@ -56,6 +56,11 @@ export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 log "Starte $PROVIDER ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
 set +e
 if [ "$PROVIDER" = "gemini" ]; then
+  if [ -z "${GEMINI_API_KEY:-}" ] && [ -f /work/gemini-oauth.json ]; then
+    cp /work/gemini-oauth.json "$HOME/.gemini/oauth_creds.json"
+    chmod 600 "$HOME/.gemini/oauth_creds.json"
+    printf '{"security":{"auth":{"selectedType":"oauth-personal"}}}\n' > "$HOME/.gemini/settings.json"
+  fi
   {
     cat /factory/playbook.md
     echo ""
