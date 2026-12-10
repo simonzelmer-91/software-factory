@@ -289,6 +289,21 @@ test("limitRetryStatus wartet 10 Minuten nach Reset und nutzt die letzte Phase",
 
   const nonLimit = issue([{ ...failed, body: "<!-- software-factory:failed:build -->\nTypecheck fehlgeschlagen" }]);
   assert.equal(limitRetryStatus(nonLimit, new Date("2026-12-10T17:10:00Z"), 0), null);
+
+  const fallback = limitRetryStatus(i, new Date("2026-12-10T13:43:00Z"), 0, {
+    activeProvider: "claude",
+    fallbackProvider: "gemini",
+    fallbackReady: true,
+  });
+  assert.equal(fallback?.action, "retry");
+  if (fallback?.action === "retry") assert.equal(fallback.switchTo, "gemini");
+
+  // Nach automatischem Wechsel gilt Gemini auch für Folgeschritte (bis Mensch /claude schreibt)
+  const afterFallback = {
+    body: "Spec: x",
+    comments: [failed, c("alex", "<!-- software-factory:limit-fallback:check -->\nProvider: gemini")],
+  };
+  assert.equal(providerForIssue(cfg({ provider: "claude" }), afterFallback), "gemini");
 });
 
 // ---------- Provider-Wechsel (Claude / Gemini) ----------

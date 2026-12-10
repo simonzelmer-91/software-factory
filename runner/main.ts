@@ -17,6 +17,8 @@ export type Config = {
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
   maxParallel: number;
   provider?: Provider;
+  /** Automatischer Ausweich-Provider bei Nutzungslimit (Standard: "gemini", mit false deaktivierbar) */
+  limitFallback?: Provider | false;
   model: string;
   geminiModel?: string;
   workflow: string;
@@ -79,7 +81,7 @@ function log(event: string, data: Record<string, unknown> = {}) {
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   return {
-    label: "factory", maxParallel: 2, provider: "claude", model: "opus", geminiModel: "gemini-4-neon",
+    label: "factory", maxParallel: 2, provider: "claude", limitFallback: "gemini", model: "opus", geminiModel: "gemini-4-neon",
     workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
@@ -249,9 +251,19 @@ export function parseLimitReset(text: string, failedAt: Date): Date | null {
   return null;
 }
 
-/** Prüft, ob ein fehlgeschlagenes Issue wegen Nutzungslimit automatisch neu gestartet werden soll (10 Min. nach Reset). */
-export function limitRetryStatus(issue: Issue, now = new Date(), retriesUsed = 0):
-  | { action: "retry"; phase: Phase; reset: Date; restartAt: Date }
+const providerConfigured = (p: Provider): boolean =>
+  p === "gemini"
+    ? Boolean(process.env.GEMINI_API_KEY || hasGeminiAuth())
+    : Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY);
+
+/** Prüft, ob ein fehlgeschlagenes Issue wegen Nutzungslimit automatisch neu gestartet (oder auf Fallback-Provider gewechselt) werden soll. */
+export function limitRetryStatus(
+  issue: Issue,
+  now = new Date(),
+  retriesUsed = 0,
+  opts: { activeProvider?: Provider; fallbackProvider?: Provider | false; fallbackReady?: boolean } = {},
+):
+  | { action: "retry"; phase: Phase; reset: Date; restartAt: Date; switchTo?: Provider }
   | { action: "wait"; reset: Date; restartAt: Date }
   | { action: "max-retries" }
   | null {
@@ -263,6 +275,12 @@ export function limitRetryStatus(issue: Issue, now = new Date(), retriesUsed = 0
   const failedAt = new Date(marker.comment.createdAt);
   const reset = parseLimitReset(marker.comment.body, failedAt) ?? new Date(failedAt.getTime() + LIMIT_FALLBACK_MS);
   const restartAt = new Date(reset.getTime() + LIMIT_GRACE_MS);
+
+  const fallback = opts.fallbackProvider;
+  if (fallback && opts.activeProvider && fallback !== opts.activeProvider && opts.fallbackReady) {
+    return { action: "retry", phase: marker.phase ?? "build", reset, restartAt, switchTo: fallback };
+  }
+
   if (now.getTime() < restartAt.getTime()) return { action: "wait", reset, restartAt };
   return { action: "retry", phase: marker.phase ?? "build", reset, restartAt };
 }
@@ -304,7 +322,8 @@ export function providerSelectionForIssue(cfg: Config, issue: Pick<Issue, "body"
   const fromBody = parseProviderDirective(issue.body || "");
   if (fromBody) active = fromBody;
   for (const c of issue.comments) {
-    if (isFactoryComment(c) || !isTrusted(cfg, loginOf(c))) continue;
+    const isFallback = isFactoryComment(c) && c.body.includes(`${MARK}limit-fallback`);
+    if (!isFallback && (isFactoryComment(c) || !isTrusted(cfg, loginOf(c)))) continue;
     const fromComment = parseProviderDirective(c.body || "");
     if (fromComment) active = fromComment;
   }
@@ -863,7 +882,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let lost = false;
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
-    let limitRetryInfo: { reset: Date; retriesUsed: number; state: IssueState } | null = null;
+    let limitRetryInfo: { reset: Date; retriesUsed: number; state: IssueState; switchTo?: Provider } | null = null;
     if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
@@ -884,11 +903,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     else if (!answered && current === "failed") {
       const s = getState(cfg, repo, issue.number);
-      const check = limitRetryStatus(issue, new Date(), s.limitRetries ?? 0);
+      const activeProvider = providerForIssue(cfg, issue);
+      const fallback = cfg.limitFallback === undefined ? "gemini" : cfg.limitFallback;
+      const check = limitRetryStatus(issue, new Date(), s.limitRetries ?? 0, {
+        activeProvider,
+        fallbackProvider: fallback,
+        fallbackReady: fallback ? providerConfigured(fallback) : false,
+      });
       if (check?.action === "retry") {
         phase = check.phase;
         mode = "retry";
-        limitRetryInfo = { reset: check.reset, retriesUsed: s.limitRetries ?? 0, state: s };
+        limitRetryInfo = { reset: check.reset, retriesUsed: s.limitRetries ?? 0, state: s, switchTo: check.switchTo };
       }
     }
     else if (answered && current === "review") {
@@ -901,10 +926,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
     if (limitRetryInfo) {
       setState(cfg, repo, issue.number, { ...limitRetryInfo.state, limitRetries: limitRetryInfo.retriesUsed + 1 });
-      const when = limitRetryInfo.reset.toISOString().slice(0, 16).replace("T", " ");
-      await gh(["issue", "comment", String(issue.number), "-R", repo, "--body-file", "-"],
-        `🔄 Das Claude-Nutzungslimit ist seit ${when} UTC zurückgesetzt (+ 10 Min. Puffer). Automatischer Neustart in der letzten Phase (\`${phase}\`).`);
-      log("limit:auto-retry", { repo, issue: issue.number, phase, attempt: limitRetryInfo.retriesUsed + 1, reset: limitRetryInfo.reset.toISOString() });
+      if (limitRetryInfo.switchTo) {
+        const fromProvider = providerForIssue(cfg, issue);
+        const target = limitRetryInfo.switchTo;
+        const body = `🔄 Nutzungslimit erreicht — automatischer Wechsel auf **${target}**.\n\nProvider: ${target}`;
+        await comment(repo, issue.number, `limit-fallback:${phase}`, body);
+        issue.comments.push({ author: { login: FACTORY_LOGIN }, body: `${MARK}limit-fallback:${phase} -->\n${body}`, createdAt: new Date().toISOString() });
+        log("limit:auto-fallback", { repo, issue: issue.number, phase, from: fromProvider, to: target });
+      } else {
+        const when = limitRetryInfo.reset.toISOString().slice(0, 16).replace("T", " ");
+        await gh(["issue", "comment", String(issue.number), "-R", repo, "--body-file", "-"],
+          `🔄 Das Claude-Nutzungslimit ist seit ${when} UTC zurückgesetzt (+ 10 Min. Puffer). Automatischer Neustart in der letzten Phase (\`${phase}\`).`);
+        log("limit:auto-retry", { repo, issue: issue.number, phase, attempt: limitRetryInfo.retriesUsed + 1, reset: limitRetryInfo.reset.toISOString() });
+      }
     }
 
     if (phase === "accept") {
