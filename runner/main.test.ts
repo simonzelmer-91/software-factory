@@ -8,8 +8,9 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, projectSecretArgs, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  buildPrompt, caddyConfig, detectUsageLimit, humanCommentsSinceFactory, lastFactoryMarker, limitRetryStatus,
+  parseLimitReset, projectSecretArgs, readJobFile, redact, reworksSinceApproval, setFactoryLogin, writeJobFile,
+  type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -244,4 +245,48 @@ test("projectSecretArgs: Ordner schreibgeschützt, env per --env-file, nur für 
   assert.deepEqual(args, ["-v", `${join(base, "me__app")}:/project-secrets:ro`, "--env-file", join(base, "me__app", "env")]);
   assert.ok(!args.join(" ").includes("A=1"), "Werte stehen nie auf der Kommandozeile");
   assert.deepEqual(projectSecretArgs("me/other", base), []);
+});
+
+// ---------- Nutzungslimit-Erkennung & automatischer Neustart ----------
+
+test("detectUsageLimit erkennt Limit-Meldungen und ignoriert andere Fehler", () => {
+  assert.equal(detectUsageLimit("You've hit your 5-hour limit · resets 5pm (UTC)"), true);
+  assert.equal(detectUsageLimit("Claude AI usage limit reached"), true);
+  assert.equal(detectUsageLimit("Ignoring 14 permissions.allow entries"), false);
+});
+
+test("parseLimitReset liest Uhrzeit, Datum und relative Angaben", () => {
+  const failedAt = new Date("2026-12-10T13:42:45Z");
+  assert.equal(parseLimitReset("resets 5pm (UTC)", failedAt)?.toISOString(), "2026-12-10T17:00:00.000Z");
+  assert.equal(parseLimitReset("resets 1:20am (UTC)", new Date("2026-12-09T21:37:34Z"))?.toISOString(), "2026-12-10T01:20:00.000Z");
+  assert.equal(parseLimitReset("resets Dec 12, 5:30pm (UTC)", failedAt)?.toISOString(), "2026-12-12T17:30:00.000Z");
+  assert.equal(parseLimitReset("resets in 2 hours 15 minutes", failedAt)?.toISOString(), "2026-12-10T15:57:45.000Z");
+  assert.equal(parseLimitReset("unbekannter fehler", failedAt), null);
+});
+
+test("limitRetryStatus wartet 10 Minuten nach Reset und nutzt die letzte Phase", () => {
+  const failed = {
+    author: { login: "alex" },
+    body: "<!-- software-factory:failed:build -->\nYou've hit your 5-hour limit · resets 5pm (UTC)",
+    createdAt: "2026-12-10T13:42:45Z",
+  };
+  const i = issue([failed]);
+
+  const before = limitRetryStatus(i, new Date("2026-12-10T17:09:59Z"), 0);
+  assert.equal(before?.action, "wait");
+
+  const ready = limitRetryStatus(i, new Date("2026-12-10T17:10:00Z"), 0);
+  assert.equal(ready?.action, "retry");
+  if (ready?.action === "retry") assert.equal(ready.phase, "build");
+
+  const acceptIssue = issue([{ ...failed, body: "<!-- software-factory:failed:accept -->\nusage limit · resets 5pm (UTC)" }]);
+  const acceptReady = limitRetryStatus(acceptIssue, new Date("2026-12-10T17:10:00Z"), 0);
+  assert.equal(acceptReady?.action, "retry");
+  if (acceptReady?.action === "retry") assert.equal(acceptReady.phase, "accept");
+
+  const maxed = limitRetryStatus(i, new Date("2026-12-10T17:10:00Z"), 3);
+  assert.equal(maxed?.action, "max-retries");
+
+  const nonLimit = issue([{ ...failed, body: "<!-- software-factory:failed:build -->\nTypecheck fehlgeschlagen" }]);
+  assert.equal(limitRetryStatus(nonLimit, new Date("2026-12-10T17:10:00Z"), 0), null);
 });

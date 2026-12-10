@@ -143,7 +143,7 @@ export function redact(text: string): string {
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number };
+type IssueState = { lostRetries?: number; limitRetries?: number };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -176,14 +176,87 @@ export const isFactoryComment = (c: Comment) => !!FACTORY_LOGIN && loginOf(c) ==
 export const isTrusted = (cfg: Config, login: string) =>
   !!login && (login === FACTORY_LOGIN || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
 
-/** Letzter Kommentar der Factory: Status und Phase aus dem Marker. */
-export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase } | null {
+/** Letzter Kommentar der Factory: Kommentar-Objekt, Status und Phase aus dem Marker. */
+function lastFactoryComment(issue: Issue): { status: string; phase?: Phase; comment: Comment } | null {
   for (let i = issue.comments.length - 1; i >= 0; i--) {
-    if (!isFactoryComment(issue.comments[i])) continue;
-    const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m) return { status: m[1], phase: m[2] as Phase | undefined };
+    const comment = issue.comments[i];
+    if (!isFactoryComment(comment)) continue;
+    const m = comment.body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
+    if (m) return { status: m[1], phase: m[2] as Phase | undefined, comment };
   }
   return null;
+}
+
+/** Letzter Kommentar der Factory: Status und Phase aus dem Marker. */
+export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase } | null {
+  const hit = lastFactoryComment(issue);
+  return hit ? { status: hit.status, phase: hit.phase } : null;
+}
+
+const LIMIT_GRACE_MS = 10 * 60 * 1000;
+const LIMIT_FALLBACK_MS = 5 * 60 * 60 * 1000;
+const MAX_LIMIT_RETRIES = 3;
+const LIMIT_RE = /(hit your .*limit|usage limit|limit reached|rate limit|rate_limit_error|quota exceeded|too many requests|429 too many requests|out of extra usage)/i;
+const MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+export const detectUsageLimit = (body: string): boolean => LIMIT_RE.test(body);
+
+/** Liest z. B. "resets 5pm (UTC)", "resets 11:40am (UTC)", "resets Dec 12, 5pm (UTC)" oder "resets in 2 hours 15 minutes". */
+export function parseLimitReset(text: string, failedAt: Date): Date | null {
+  const abs = text.match(
+    /resets\s+(?:([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?|(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?|(?:at\s+)?)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(UTC\)/i
+  );
+  if (abs) {
+    let hour = Number(abs[7]);
+    const minute = abs[8] ? Number(abs[8]) : 0;
+    const ampm = (abs[9] || "").toLowerCase();
+    if (ampm === "pm" && hour < 12) hour += 12;
+    if (ampm === "am" && hour === 12) hour = 0;
+    if (hour > 23 || minute > 59) return null;
+
+    const monthName = abs[1] || abs[5];
+    const dayNum = abs[2] || abs[4];
+    const yearNum = abs[3] || abs[6];
+    if (monthName && dayNum) {
+      const month = MONTHS[monthName.slice(0, 3).toLowerCase()];
+      if (month === undefined) return null;
+      const year = yearNum ? Number(yearNum) : failedAt.getUTCFullYear();
+      let d = new Date(Date.UTC(year, month, Number(dayNum), hour, minute));
+      if (!yearNum && d <= failedAt) d = new Date(Date.UTC(year + 1, month, Number(dayNum), hour, minute));
+      return d;
+    }
+    let d = new Date(Date.UTC(failedAt.getUTCFullYear(), failedAt.getUTCMonth(), failedAt.getUTCDate(), hour, minute));
+    if (d <= failedAt) d = new Date(d.getTime() + 24 * 60 * 60 * 1000);
+    return d;
+  }
+
+  const rel = text.match(
+    /resets\s+in\s+(?:(\d+)\s*(?:hours|hour|hrs|hr|h))?(?:\s*(?:and|,)?\s*(\d+)\s*(?:minutes|minute|mins|min|m))?/i
+  );
+  if (rel && (rel[1] || rel[2])) {
+    const hours = rel[1] ? Number(rel[1]) : 0;
+    const mins = rel[2] ? Number(rel[2]) : 0;
+    return new Date(failedAt.getTime() + (hours * 60 + mins) * 60 * 1000);
+  }
+  return null;
+}
+
+/** Prüft, ob ein fehlgeschlagenes Issue wegen Nutzungslimit automatisch neu gestartet werden soll (10 Min. nach Reset). */
+export function limitRetryStatus(issue: Issue, now = new Date(), retriesUsed = 0):
+  | { action: "retry"; phase: Phase; reset: Date; restartAt: Date }
+  | { action: "wait"; reset: Date; restartAt: Date }
+  | { action: "max-retries" }
+  | null {
+  const marker = lastFactoryComment(issue);
+  if (marker?.status !== "failed") return null;
+  if (!detectUsageLimit(marker.comment.body)) return null;
+  if (retriesUsed >= MAX_LIMIT_RETRIES) return { action: "max-retries" };
+
+  const failedAt = new Date(marker.comment.createdAt);
+  const reset = parseLimitReset(marker.comment.body, failedAt) ?? new Date(failedAt.getTime() + LIMIT_FALLBACK_MS);
+  const restartAt = new Date(reset.getTime() + LIMIT_GRACE_MS);
+  if (now.getTime() < restartAt.getTime()) return { action: "wait", reset, restartAt };
+  return { action: "retry", phase: marker.phase ?? "build", reset, restartAt };
 }
 
 /** Wie oft die Abnahme seit der letzten Freigabe bzw. dem letzten Review zurückgegeben hat. */
@@ -723,6 +796,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let lost = false;
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
+    let limitRetryInfo: { reset: Date; retriesUsed: number; state: IssueState } | null = null;
     if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
@@ -735,7 +809,21 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
-    else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    else if (answered && current === "failed") {
+      phase = (marker?.phase as Phase) ?? "build";
+      mode = "retry";
+      const s = getState(cfg, repo, issue.number);
+      if (s.limitRetries) setState(cfg, repo, issue.number, { ...s, limitRetries: 0 });
+    }
+    else if (!answered && current === "failed") {
+      const s = getState(cfg, repo, issue.number);
+      const check = limitRetryStatus(issue, new Date(), s.limitRetries ?? 0);
+      if (check?.action === "retry") {
+        phase = check.phase;
+        mode = "retry";
+        limitRetryInfo = { reset: check.reset, retriesUsed: s.limitRetries ?? 0, state: s };
+      }
+    }
     else if (answered && current === "review") {
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
@@ -744,6 +832,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
+    if (limitRetryInfo) {
+      setState(cfg, repo, issue.number, { ...limitRetryInfo.state, limitRetries: limitRetryInfo.retriesUsed + 1 });
+      const when = limitRetryInfo.reset.toISOString().slice(0, 16).replace("T", " ");
+      await gh(["issue", "comment", String(issue.number), "-R", repo, "--body-file", "-"],
+        `🔄 Das Claude-Nutzungslimit ist seit ${when} UTC zurückgesetzt (+ 10 Min. Puffer). Automatischer Neustart in der letzten Phase (\`${phase}\`).`);
+      log("limit:auto-retry", { repo, issue: issue.number, phase, attempt: limitRetryInfo.retriesUsed + 1, reset: limitRetryInfo.reset.toISOString() });
+    }
 
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
