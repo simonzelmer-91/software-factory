@@ -255,6 +255,10 @@ test("detectUsageLimit erkennt Limit-Meldungen und ignoriert andere Fehler", () 
   assert.equal(detectUsageLimit("Ignoring 14 permissions.allow entries"), false);
 });
 
+test("detectUsageLimit erkennt das Gemini-Kontingent", () => {
+  assert.equal(detectUsageLimit("RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 47m7s."), true);
+});
+
 test("parseLimitReset liest Uhrzeit, Datum und relative Angaben", () => {
   const failedAt = new Date("2026-12-10T13:42:45Z");
   assert.equal(parseLimitReset("resets 5pm (UTC)", failedAt)?.toISOString(), "2026-12-10T17:00:00.000Z");
@@ -284,7 +288,7 @@ test("limitRetryStatus wartet 10 Minuten nach Reset und nutzt die letzte Phase",
   assert.equal(acceptReady?.action, "retry");
   if (acceptReady?.action === "retry") assert.equal(acceptReady.phase, "accept");
 
-  const maxed = limitRetryStatus(i, new Date("2026-12-10T17:10:00Z"), 3);
+  const maxed = limitRetryStatus(i, new Date("2026-12-10T17:10:00Z"), 8);
   assert.equal(maxed?.action, "max-retries");
 
   const nonLimit = issue([{ ...failed, body: "<!-- software-factory:failed:build -->\nTypecheck fehlgeschlagen" }]);
@@ -298,12 +302,12 @@ test("limitRetryStatus wartet 10 Minuten nach Reset und nutzt die letzte Phase",
   assert.equal(fallback?.action, "retry");
   if (fallback?.action === "retry") assert.equal(fallback.switchTo, "gemini");
 
-  // Nach automatischem Wechsel gilt Gemini auch für Folgeschritte (bis Mensch /claude schreibt)
+  // Der automatische Wechsel gilt nur für den einen Lauf: danach wieder Claude
   const afterFallback = {
     body: "Spec: x",
     comments: [failed, c("alex", "<!-- software-factory:limit-fallback:check -->\nProvider: gemini")],
   };
-  assert.equal(providerForIssue(cfg({ provider: "claude" }), afterFallback), "gemini");
+  assert.equal(providerForIssue(cfg({ provider: "claude" }), afterFallback), "claude");
 });
 
 // ---------- Provider-Wechsel (Claude / Gemini) ----------

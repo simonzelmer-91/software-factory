@@ -42,7 +42,7 @@ export type Config = {
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; polish?: boolean };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -153,7 +153,15 @@ export function redact(text: string): string {
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number; limitRetries?: number };
+type IssueState = {
+  lostRetries?: number; limitRetries?: number;
+  /** Provider des letzten Laufs: entscheidet, wessen Nutzungslimit abgelaufen ist */
+  lastProvider?: Provider;
+  /** Gemini hat am Code gearbeitet: vor der Abnahme ist ein Feinschliff mit Claude fällig */
+  needsPolish?: boolean;
+  /** Der Feinschliff läuft bzw. muss wiederholt werden (nur Claude) */
+  polishing?: boolean;
+};
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -205,8 +213,8 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
 
 const LIMIT_GRACE_MS = 10 * 60 * 1000;
 const LIMIT_FALLBACK_MS = 5 * 60 * 60 * 1000;
-const MAX_LIMIT_RETRIES = 3;
-const LIMIT_RE = /(hit your .*limit|usage limit|limit reached|rate limit|rate_limit_error|quota exceeded|too many requests|429 too many requests|out of extra usage)/i;
+const MAX_LIMIT_RETRIES = 8; // Claude- und Gemini-Limits zählen zusammen
+const LIMIT_RE = /(hit your .*limit|usage limit|limit reached|rate limit|rate_limit_error|quota exceeded|quota reached|resource_exhausted|too many requests|429 too many requests|out of extra usage)/i;
 const MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 
 export const detectUsageLimit = (body: string): boolean => LIMIT_RE.test(body);
@@ -322,8 +330,8 @@ export function providerSelectionForIssue(cfg: Config, issue: Pick<Issue, "body"
   const fromBody = parseProviderDirective(issue.body || "");
   if (fromBody) active = fromBody;
   for (const c of issue.comments) {
-    const isFallback = isFactoryComment(c) && c.body.includes(`${MARK}limit-fallback`);
-    if (!isFallback && (isFactoryComment(c) || !isTrusted(cfg, loginOf(c)))) continue;
+    // Der automatische Wechsel nach einem Limit gilt nur für den einen Lauf, danach wieder der Standard
+    if (isFactoryComment(c) || !isTrusted(cfg, loginOf(c))) continue;
     const fromComment = parseProviderDirective(c.body || "");
     if (fromComment) active = fromComment;
   }
@@ -443,6 +451,7 @@ async function listContainers(): Promise<Container[]> {
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
       finishedAt: info.State.FinishedAt,
+      polish: info.Config.Labels["sf.polish"] === "1",
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
   }
@@ -500,13 +509,17 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
-async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
+async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, override?: Provider) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
   for (const f of ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err"]) rmSync(join(dir, f), { force: true });
-  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
+  const sel: { provider: Provider; model?: string } = override ? { provider: override } : providerSelectionForIssue(cfg, issue);
+  const state = getState(cfg, repo, issue.number);
+  const polish = phase === "build" && !!state.polishing;
+  const polishText = `Feinschliff: Eine andere KI (Gemini) hat an diesem Stand gebaut. Prüfe den gesamten Branch kritisch gegen die Spec, behebe Fehler und Unsauberkeiten und gib dem Ergebnis den letzten Schliff. Beginne direkt mit implementing, lass danach factory-verify laufen und melde built mit dem PR ${prUrl ?? ""}, auch wenn nichts zu ändern war. Keinen zweiten PR öffnen.`;
+  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, polish ? polishText : extra));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
     await comment(repo, issue.number, "claimed",
@@ -521,7 +534,6 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
-  const sel = providerSelectionForIssue(cfg, issue);
   const provider = sel.provider;
   const model = provider === "gemini" ? (sel.model ?? cfg.geminiModel ?? "gemini-4-neon") : cfg.model;
   const authVar = provider === "gemini"
@@ -537,12 +549,18 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     return;
   }
 
+  setState(cfg, repo, issue.number, {
+    ...state, lastProvider: provider,
+    needsPolish: state.needsPolish || (phase === "build" && provider === "gemini"),
+  });
+
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", "-f", name]).catch(() => {});
   await docker([
     "run", "-d", "--name", name,
     "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`,
     "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`, "--label", `sf.provider=${provider}`,
+    ...(polish ? ["--label", "sf.polish=1"] : []),
     ...agentLimits(cfg),
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
     "-e", `PROVIDER=${provider}`, "-e", `MODEL=${model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`,
@@ -626,7 +644,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   }) + "\n");
 
   if (ended) {
-    setState(cfg, c.repo, c.issue, {});
+    const s = getState(cfg, c.repo, c.issue);
+    const polished = c.polish && status.status === "accepting";
+    setState(cfg, c.repo, c.issue, polished ? {} : { needsPolish: s.needsPolish, polishing: s.polishing });
   } else {
     let detail = rawResultText ? rawResultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
@@ -823,7 +843,8 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   await syncBoard(cfg, issue.url, "failed");
   await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`,
     `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`);
-  setState(cfg, repo, issue.number, {});
+  const { needsPolish, polishing } = getState(cfg, repo, issue.number);
+  setState(cfg, repo, issue.number, { needsPolish, polishing });
   return false;
 }
 
@@ -903,8 +924,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     else if (!answered && current === "failed") {
       const s = getState(cfg, repo, issue.number);
-      const activeProvider = providerForIssue(cfg, issue);
-      const fallback = cfg.limitFallback === undefined ? "gemini" : cfg.limitFallback;
+      const activeProvider = s.lastProvider ?? providerForIssue(cfg, issue);
+      // Feinschliff und Abnahme macht nur Claude: dort wird auf das Ende des Limits gewartet
+      const claudeOnly = marker?.phase === "accept" || !!s.polishing;
+      const fallback = claudeOnly ? false : cfg.limitFallback === undefined ? "gemini" : cfg.limitFallback;
       const check = limitRetryStatus(issue, new Date(), s.limitRetries ?? 0, {
         activeProvider,
         fallbackProvider: fallback,
@@ -924,8 +947,16 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
+    const claudeReady = providerConfigured("claude");
+    // Vor der Abnahme: Hat Gemini mitgebaut, geht der Stand erst zum Feinschliff an Claude
+    if (phase === "accept" && claudeReady && getState(cfg, repo, issue.number).needsPolish) {
+      phase = "build";
+      mode = "new";
+      prUrl ??= (await findPr(repo, issue.number, "open"))?.url;
+      setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), polishing: true });
+    }
     if (limitRetryInfo) {
-      setState(cfg, repo, issue.number, { ...limitRetryInfo.state, limitRetries: limitRetryInfo.retriesUsed + 1 });
+      setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), limitRetries: limitRetryInfo.retriesUsed + 1 });
       if (limitRetryInfo.switchTo) {
         const fromProvider = providerForIssue(cfg, issue);
         const target = limitRetryInfo.switchTo;
@@ -941,14 +972,16 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       }
     }
 
+    const claudeOnly = phase === "accept" || (phase === "build" && !!getState(cfg, repo, issue.number).polishing);
+    const override = claudeOnly && claudeReady ? "claude" : limitRetryInfo?.switchTo;
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
+        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, override);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, override);
     }
     slots.free--;
   }
