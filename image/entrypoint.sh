@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Startet einen Factory-Job: Repo holen, Branch auschecken, Claude Code oder Gemini CLI mit Playbook laufen lassen.
-# Erwartet: REPO, ISSUE, BRANCH, PROVIDER (claude|gemini), MODEL, WORKFLOW, GH_TOKEN,
-# CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY (bei claude) oder GEMINI_API_KEY (bei gemini)
+# Startet einen Factory-Job: Repo holen, Branch auschecken, Claude Code, Antigravity (Gemini) oder OpenAI Codex CLI mit Playbook laufen lassen.
+# Erwartet: REPO, ISSUE, BRANCH, PROVIDER (claude|gemini|openai), MODEL, WORKFLOW, GH_TOKEN,
+# CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY (bei claude), GEMINI_API_KEY / /gemini-auth (bei gemini) oder /codex-auth (bei openai)
 # und /work/prompt.md (vom Runner geschrieben).
 set -euo pipefail
 
@@ -14,11 +14,13 @@ export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept =
 WORKFLOW="${WORKFLOW:-starter-kit}"
 
 # Workflow-Skills als Nutzer-Skills bereitstellen (landen nicht im Ziel-Repo)
-mkdir -p "$HOME/.claude/skills" "$HOME/.gemini/skills" "$HOME/.gemini/antigravity-cli/skills"
+mkdir -p "$HOME/.claude/skills" "$HOME/.gemini/skills" "$HOME/.gemini/antigravity-cli/skills" "$HOME/.codex/skills" "$HOME/.agents/skills"
 if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.gemini/skills/"
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.gemini/antigravity-cli/skills/"
+  cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.codex/skills/"
+  cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.agents/skills/"
 fi
 
 gh auth setup-git >/dev/null
@@ -102,6 +104,70 @@ if [ "$PROVIDER" = "gemini" ]; then
     --output-format json \
     > /work/claude.jsonl 2> /work/claude.err
   CODE=$?
+elif [ "$PROVIDER" = "openai" ]; then
+  mkdir -p "$HOME/.codex"
+  if [ -d /codex-auth ]; then
+    cp -r /codex-auth/. "$HOME/.codex/"
+  fi
+  # Projekt-Skills (.claude/skills + UI-Skills aus .agents/skills) und Factory-Workflow-Skills für Codex bereitstellen
+  mkdir -p "$HOME/.codex/skills" "$HOME/.agents/skills"
+  if [ -d ".claude/skills" ]; then
+    cp -r ".claude/skills/." "$HOME/.codex/skills/"
+    cp -r ".claude/skills/." "$HOME/.agents/skills/"
+  fi
+  if [ -d ".agents/skills" ]; then
+    cp -r ".agents/skills/." "$HOME/.codex/skills/"
+  fi
+  if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
+    cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.codex/skills/"
+    cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.agents/skills/"
+  fi
+  {
+    cat /factory/playbook.md
+    if [ -d ".claude/rules" ]; then
+      echo ""
+      echo "---"
+      echo ""
+      echo "## Projekt-Regeln (.claude/rules)"
+      for f in .claude/rules/*.md; do
+        [ -f "$f" ] || continue
+        echo ""
+        echo "### $(basename "$f")"
+        cat "$f"
+      done
+    fi
+    if [ -d ".claude/agents" ]; then
+      echo ""
+      echo "---"
+      echo ""
+      echo "## Projekt-Agenten (.claude/agents)"
+      echo "Beachte bei den jeweiligen Aufgaben die folgenden Rollen-Richtlinien:"
+      for f in .claude/agents/*.md; do
+        [ -f "$f" ] || continue
+        echo ""
+        echo "### $(basename "$f" .md)"
+        cat "$f"
+      done
+    fi
+    if [ -d ".agents/skills" ]; then
+      echo ""
+      echo "---"
+      echo ""
+      echo "## UI- & Projekt-Skills"
+      echo "Nutze bei Frontend- und UI-Aufgaben die im Repo unter \`.agents/skills/\` (und \`~/.codex/skills/\`) installierten Skills (z. B. \`emil-design-eng\`, \`animate\`, \`ask-sonner\`, \`break-ui\`, \`fix-layout-shift\` usw.)."
+    fi
+    echo ""
+    echo "---"
+    echo ""
+    cat /work/prompt.md
+  } > /work/openai-prompt.md
+  codex exec \
+    --model "$MODEL" \
+    --dangerously-bypass-approvals-and-sandbox \
+    --json \
+    - < /work/openai-prompt.md \
+    > /work/claude.jsonl 2> /work/claude.err
+  CODE=$?
 else
   claude -p "$(cat /work/prompt.md)" \
     --append-system-prompt-file /factory/playbook.md \
@@ -114,5 +180,5 @@ else
 fi
 set -e
 log "$PROVIDER beendet mit Exit-Code $CODE"
-tail -n 1 /work/claude.jsonl | jq -r '"Ergebnis: " + ((.result // .status // "-") | tostring | .[0:500])' 2>/dev/null || true
+tail -n 1 /work/claude.jsonl | jq -r '"Ergebnis: " + ((.result // .error.message // .message // .status // .type // "-") | tostring | .[0:500])' 2>/dev/null || true
 exit $CODE

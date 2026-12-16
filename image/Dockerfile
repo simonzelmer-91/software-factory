@@ -12,8 +12,8 @@ RUN apt-get update -qq \
  && apt-get update -qq && apt-get install -y -qq gh \
  && rm -rf /var/lib/apt/lists/*
 
-# Playwright als globales Paket (Browser sind im Basis-Image schon vorhanden)
-RUN npm install -g playwright@1.65.0 && npm cache clean --force
+# Playwright und OpenAI Codex CLI als globale Pakete (Browser sind im Basis-Image schon vorhanden)
+RUN npm install -g playwright@1.65.0 @openai/codex@latest && npm cache clean --force
 ENV NODE_PATH=/usr/lib/node_modules
 
 # Factory-Werkzeuge, Playbook und Workflow

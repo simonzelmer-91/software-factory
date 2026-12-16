@@ -8,6 +8,7 @@
   "limitFallback": "gemini",
   "model": "opus",
   "geminiModel": "gemini-4-neon",
+  "openaiModel": "gpt-6.3-astra",
   "workflow": "starter-kit",
   "pollSeconds": 60,
   "jobTimeoutMinutes": 90,

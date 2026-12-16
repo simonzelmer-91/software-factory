@@ -345,8 +345,25 @@ test("providerForIssue nimmt die letzte berechtigte Wahl und ignoriert Unberecht
   assert.equal(providerForIssue(base, i2), "claude");
 });
 
-test("redact entfernt auch Google/Gemini-Keys", () => {
-  const out = redact("key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456 GEMINI_API_KEY=AIzaSecretValue1234567890");
+test("redact entfernt auch Google/Gemini- und OpenAI-Keys", () => {
+  const out = redact("key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456 GEMINI_API_KEY=AIzaSecretValue1234567890 sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234 OPENAI_API_KEY=sk-secret123");
   assert.ok(!out.includes("AIzaSy"));
   assert.ok(!out.includes("AIzaSecret"));
+  assert.ok(!out.includes("sk-proj-AbCd"));
+  assert.ok(!out.includes("sk-secret123"));
+});
+
+test("parseProviderDirective erkennt OpenAI / Codex / Astra", () => {
+  assert.deepEqual(parseProviderDirective("/openai"), { provider: "openai", model: undefined });
+  assert.deepEqual(parseProviderDirective("/codex astra"), { provider: "openai", model: "gpt-6.3-astra" });
+  assert.deepEqual(parseProviderDirective("/astra"), { provider: "openai", model: "gpt-6.3-astra" });
+  assert.deepEqual(parseProviderDirective("Provider: openai 6.3-astra\nSpec: x"), { provider: "openai", model: "gpt-6.3-astra" });
+  assert.deepEqual(parseProviderDirective("weiter mit codex sol"), { provider: "openai", model: "gpt-6.2-sol" });
+});
+
+test("finish erkennt Codex turn.failed als Fehler", async () => {
+  const codexErr = JSON.stringify({ type: "turn.failed", error: { message: "usage limit reached" } }) + "\n";
+  const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "claude.jsonl": codexErr }, 1);
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes("usage limit reached"));
 });

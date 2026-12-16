@@ -7,6 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, setFactoryLogin, tick } from "./main.ts";
 
+const codexAuthDir = mkdtempSync(join(tmpdir(), "sf-codex-auth-"));
+writeFileSync(join(codexAuthDir, "auth.json"), "{}");
+process.env.CODEX_AUTH_DIR = codexAuthDir;
 process.env.CLAUDE_CODE_OAUTH_TOKEN = "test";
 process.env.GEMINI_API_KEY = "test";
 
@@ -104,4 +107,16 @@ test("Claude-Limit: Gemini baut, Claude macht Feinschliff und Abnahme", async ()
   agentReports("review", limit); // Limit in der Abnahme: ebenfalls warten
   await tick(cfg);
   assert.equal(runs.length, accepts);
+});
+
+test("OpenAI (/openai): baut und nimmt eigenständig ohne Claude-Feinschliff ab", async () => {
+  setFactoryLogin("alex");
+  issue.comments = [{ author: { login: "alex" }, body: "/openai", createdAt: new Date().toISOString() }];
+  stage("approved");
+  await tick(cfg);
+  assert.deepEqual(last(), { provider: "openai", phase: "build", polish: false });
+
+  agentReports("accepting"); // OpenAI ist fertig -> direkt Abnahme durch OpenAI, kein Claude-Feinschliff
+  await tick(cfg);
+  assert.deepEqual(last(), { provider: "openai", phase: "accept", polish: false });
 });
