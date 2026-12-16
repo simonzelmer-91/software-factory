@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-export type Provider = "claude" | "gemini";
+export type Provider = "claude" | "gemini" | "openai";
 
 export type Config = {
   repos: string[];
@@ -21,6 +21,7 @@ export type Config = {
   limitFallback?: Provider | false;
   model: string;
   geminiModel?: string;
+  openaiModel?: string;
   workflow: string;
   pollSeconds: number;
   jobTimeoutMinutes: number;
@@ -49,6 +50,8 @@ type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 const GEMINI_AUTH_DIR = process.env.GEMINI_AUTH_DIR ?? "/etc/software-factory/gemini-auth";
 const hasGeminiAuth = () => existsSync(GEMINI_AUTH_DIR);
+const codexAuthDir = () => process.env.CODEX_AUTH_DIR ?? "/etc/software-factory/codex-auth";
+const hasCodexAuth = () => existsSync(codexAuthDir());
 const MARK = "<!-- software-factory:";
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board
 const STATUS: Record<string, { name: string; color: string; description: string }> = {
@@ -81,7 +84,7 @@ function log(event: string, data: Record<string, unknown> = {}) {
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   return {
-    label: "factory", maxParallel: 2, provider: "claude", limitFallback: "gemini", model: "opus", geminiModel: "gemini-4-neon",
+    label: "factory", maxParallel: 2, provider: "claude", limitFallback: "gemini", model: "opus", geminiModel: "gemini-4-neon", openaiModel: "gpt-6.3-astra",
     workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
@@ -146,9 +149,10 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
 export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
+    .replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g, "[Zugangsdaten entfernt]")
     .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GEMINI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -262,7 +266,9 @@ export function parseLimitReset(text: string, failedAt: Date): Date | null {
 const providerConfigured = (p: Provider): boolean =>
   p === "gemini"
     ? Boolean(process.env.GEMINI_API_KEY || hasGeminiAuth())
-    : Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY);
+    : p === "openai"
+      ? hasCodexAuth()
+      : Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY);
 
 /** Prüft, ob ein fehlgeschlagenes Issue wegen Nutzungslimit automatisch neu gestartet (oder auf Fallback-Provider gewechselt) werden soll. */
 export function limitRetryStatus(
@@ -309,9 +315,24 @@ const GEMINI_ALIASES: Record<string, string> = {
   hydrogen: "gemini-4-hydrogen",
 };
 
-/** Liest eine explizite Provider-Wahl aus Text/Kommentar (z. B. "/gemini", "/gemini neon", "weiter mit gemini carbon"). */
+const OPENAI_ALIASES: Record<string, string> = {
+  astra: "gpt-6.3-astra",
+  "6.3": "gpt-6.3-astra",
+  "6.3-astra": "gpt-6.3-astra",
+  "gpt-6.3-astra": "gpt-6.3-astra",
+  sol: "gpt-6.2-sol",
+  terra: "gpt-6.1-terra",
+  luna: "gpt-6-luna",
+};
+
+/** Liest eine explizite Provider-Wahl aus Text/Kommentar (z. B. "/gemini", "/gemini neon", "/openai", "/codex astra", "weiter mit openai"). */
 export function parseProviderDirective(text: string): { provider: Provider; model?: string } | null {
-  const re = /(?:^|\s)\/(claude|gemini|antigravity)(?:\s+(neon|carbon|hydrogen))?\b|\bprovider\s*:\s*(claude|gemini|antigravity)(?:\s+(neon|carbon|hydrogen))?\b|\b(?:mit|nutze|nimm|weiter\s+mit|wechsle\s+zu|switch\s+to|use)\s+(claude|gemini|antigravity)(?:\s+(neon|carbon|hydrogen))?\b/gi;
+  const tier = "(neon|carbon|hydrogen|astra|6\\.3-astra|gpt-6\\.3-astra|6\\.3|sol|terra|luna)";
+  const prov = "(claude|gemini|antigravity|openai|codex|astra)";
+  const re = new RegExp(
+    `(?:^|\\s)\\/${prov}(?:\\s+${tier})?\\b|\\bprovider\\s*:\\s*${prov}(?:\\s+${tier})?\\b|\\b(?:mit|nutze|nimm|weiter\\s+mit|wechsle\\s+zu|switch\\s+to|use)\\s+${prov}(?:\\s+${tier})?\\b`,
+    "gi",
+  );
   let picked: { provider: Provider; model?: string } | null = null;
   for (const m of text.matchAll(re)) {
     const rawProvider = (m[1] || m[3] || m[5] || "").toLowerCase();
@@ -319,6 +340,10 @@ export function parseProviderDirective(text: string): { provider: Provider; mode
     if (rawProvider === "claude") picked = { provider: "claude" };
     else if (rawProvider === "gemini" || rawProvider === "antigravity") {
       picked = { provider: "gemini", model: GEMINI_ALIASES[rawTier] };
+    } else if (rawProvider === "astra") {
+      picked = { provider: "openai", model: "gpt-6.3-astra" };
+    } else if (rawProvider === "openai" || rawProvider === "codex") {
+      picked = { provider: "openai", model: OPENAI_ALIASES[rawTier] };
     }
   }
   return picked;
@@ -535,17 +560,28 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await syncBoard(cfg, issue.url, status);
 
   const provider = sel.provider;
-  const model = provider === "gemini" ? (sel.model ?? cfg.geminiModel ?? "gemini-4-neon") : cfg.model;
+  const model = provider === "gemini"
+    ? (sel.model ?? cfg.geminiModel ?? "gemini-4-neon")
+    : provider === "openai"
+      ? (sel.model ?? cfg.openaiModel ?? "gpt-6.3-astra")
+      : cfg.model;
   const authVar = provider === "gemini"
     ? (process.env.GEMINI_API_KEY ? "GEMINI_API_KEY" : null)
-    : (process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : (process.env.ANTHROPIC_API_KEY ? "ANTHROPIC_API_KEY" : null));
+    : provider === "openai"
+      ? null
+      : (process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : (process.env.ANTHROPIC_API_KEY ? "ANTHROPIC_API_KEY" : null));
   const useGeminiAuth = provider === "gemini" && !authVar && hasGeminiAuth();
-  if (!authVar && !useGeminiAuth) {
+  const useCodexAuth = provider === "openai" && hasCodexAuth();
+  if (!authVar && !useGeminiAuth && !useCodexAuth) {
     await setStage(repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
-    const needed = provider === "gemini" ? "`GEMINI_API_KEY` oder `/etc/software-factory/gemini-auth`" : "`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`";
+    const needed = provider === "gemini"
+      ? "`GEMINI_API_KEY` oder `/etc/software-factory/gemini-auth`"
+      : provider === "openai"
+        ? "`/etc/software-factory/codex-auth` (ChatGPT/Codex-Login)"
+        : "`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`";
     await comment(repo, issue.number, `failed:${phase}`,
-      `### ⚠️ Zugang fehlt\n\nFür Provider \`${provider}\` ist ${needed} auf dem Factory-Server nicht eingerichtet.\n\n_Hinterlege den Zugang oder wechsle per Kommentar (z. B. \`/claude\` oder \`/gemini\`)._`);
+      `### ⚠️ Zugang fehlt\n\nFür Provider \`${provider}\` ist ${needed} auf dem Factory-Server nicht eingerichtet.\n\n_Hinterlege den Zugang oder wechsle per Kommentar (z. B. \`/claude\`, \`/openai\` oder \`/gemini\`)._`);
     return;
   }
 
@@ -567,6 +603,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     "-e", "GH_TOKEN", ...(authVar ? ["-e", authVar] : []), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
     ...(useGeminiAuth ? ["-v", `${GEMINI_AUTH_DIR}:/gemini-auth:ro`] : []),
+    ...(useCodexAuth ? ["-v", `${codexAuthDir()}:/codex-auth:ro`] : []),
     ...projectSecretArgs(repo), // Werte über --env-file, nicht auf der Kommandozeile
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
@@ -606,7 +643,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
-  const isError = Boolean(result.is_error || result.status === "error" || result.type === "error");
+  const isError = Boolean(result.is_error || result.status === "error" || result.type === "error" || result.type === "turn.failed");
   const durationMs = result.duration_ms ?? result.stats?.duration_ms ?? null;
   const turns = result.num_turns ?? result.stats?.tool_calls ?? null;
   const rawResultText = typeof result.result === "string" ? result.result : (result.error?.message ?? result.message ?? "");
@@ -925,9 +962,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (!answered && current === "failed") {
       const s = getState(cfg, repo, issue.number);
       const activeProvider = s.lastProvider ?? providerForIssue(cfg, issue);
-      // Feinschliff und Abnahme macht nur Claude: dort wird auf das Ende des Limits gewartet
-      const claudeOnly = marker?.phase === "accept" || !!s.polishing;
-      const fallback = claudeOnly ? false : cfg.limitFallback === undefined ? "gemini" : cfg.limitFallback;
+      const configuredFallback = cfg.limitFallback === undefined ? "gemini" : cfg.limitFallback;
+      // Feinschliff macht nur Claude; Abnahme darf Claude oder OpenAI, aber nie Gemini
+      const noFallback = !!s.polishing || (marker?.phase === "accept" && configuredFallback === "gemini");
+      const fallback = noFallback ? false : configuredFallback;
       const check = limitRetryStatus(issue, new Date(), s.limitRetries ?? 0, {
         activeProvider,
         fallbackProvider: fallback,
@@ -972,8 +1010,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       }
     }
 
-    const claudeOnly = phase === "accept" || (phase === "build" && !!getState(cfg, repo, issue.number).polishing);
-    const override = claudeOnly && claudeReady ? "claude" : limitRetryInfo?.switchTo;
+    const selectedProvider = providerForIssue(cfg, issue);
+    // Feinschliff macht immer Claude; Gemini macht keine Abnahme (OpenAI darf eigenständig abnehmen)
+    const forceClaude = (phase === "build" && !!getState(cfg, repo, issue.number).polishing)
+      || (phase === "accept" && selectedProvider === "gemini");
+    const override = forceClaude && claudeReady ? "claude" : limitRetryInfo?.switchTo;
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue);
@@ -1023,8 +1064,8 @@ async function tick(cfg: Config) {
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY && !process.env.GEMINI_API_KEY && !hasGeminiAuth()) {
-    log("config:error", { error: "Weder Claude-Zugang noch Gemini/Antigravity-Zugang (GEMINI_API_KEY / gemini-auth) gesetzt" });
+  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY && !process.env.GEMINI_API_KEY && !hasGeminiAuth() && !hasCodexAuth()) {
+    log("config:error", { error: "Weder Claude-, Gemini/Antigravity- noch OpenAI/Codex-Zugang gesetzt" });
     process.exit(1);
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
@@ -1037,7 +1078,7 @@ async function main() {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel,
-    provider: cfg.provider ?? "claude", model: cfg.model, geminiModel: cfg.geminiModel ?? "gemini-4-neon", workflow: cfg.workflow,
+    provider: cfg.provider ?? "claude", model: cfg.model, geminiModel: cfg.geminiModel ?? "gemini-4-neon", openaiModel: cfg.openaiModel ?? "gpt-6.3-astra", workflow: cfg.workflow,
   });
   while (true) {
     try {
